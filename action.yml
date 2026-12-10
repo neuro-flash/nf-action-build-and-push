@@ -27,6 +27,10 @@ inputs:
     description: 'Pass an SSH key as a build secret (--secret). Dockerfile must use --mount=type=secret,id=sshkey.'
     required: false
     default: ''
+  buildSecrets:
+    description: 'Pass BuildKit secrets (--secret). One id=value per line; id matches [A-Za-z0-9_-]+ and is used once; the value is a single line (base64-encode multi-line values); lines with an empty value are skipped. Dockerfile must use --mount=type=secret,id=<id>.'
+    required: false
+    default: ''
   useSshAgent:
     description: 'Forward the host SSH agent into the build (--ssh default). Dockerfile must use --mount=type=ssh. Requires webfactory/ssh-agent or similar setup beforehand.'
     required: false
@@ -48,6 +52,7 @@ runs:
       env:
         GCP_REGION: ${{ inputs.region }}
         GCP_NAME: ${{ inputs.serviceName }}
+        BUILD_SECRETS: ${{ inputs.buildSecrets }}
       # language=bash
       run: |
         set -e
@@ -72,6 +77,58 @@ runs:
             echo "${{ inputs.sshKey }}" > ${HOME}/.ssh_key
             DOCKER_BUILD_CMD="$DOCKER_BUILD_CMD --secret id=sshkey,src=$HOME/.ssh_key"
           fi
+
+          # begin build secrets
+          # Values go only to mode 600 temp files; the command string gets the id and the file path
+          SECRET_DIR=""
+          cleanup_build_secrets() {
+            if [ -n "$SECRET_DIR" ]; then
+              rm -rf -- "$SECRET_DIR"
+            fi
+          }
+          trap cleanup_build_secrets EXIT
+
+          if [ -n "$BUILD_SECRETS" ]; then
+            SECRET_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/build-secrets.XXXXXX")
+            chmod 700 "$SECRET_DIR"
+            secret_id_re='^[A-Za-z0-9_-]+$'
+            line_no=0
+            seen_secret_ids=" "
+            while IFS= read -r line || [ -n "$line" ]; do
+              line_no=$((line_no + 1))
+              line=${line%$'\r'}
+              line=${line#"${line%%[![:space:]]*}"}
+              if [ -z "$line" ]; then
+                continue
+              fi
+              if [[ "$line" != *=* ]]; then
+                echo "buildSecrets line ${line_no}: expected id=value" >&2
+                exit 1
+              fi
+              secret_id=${line%%=*}
+              secret_value=${line#*=}
+              if [[ ! "$secret_id" =~ $secret_id_re ]]; then
+                echo "buildSecrets line ${line_no}: id must match [A-Za-z0-9_-]+" >&2
+                exit 1
+              fi
+              if [[ "$seen_secret_ids" == *" ${secret_id} "* ]]; then
+                echo "buildSecrets line ${line_no}: id is used twice" >&2
+                exit 1
+              fi
+              seen_secret_ids="${seen_secret_ids}${secret_id} "
+              if [ -z "$secret_value" ]; then
+                echo "skipping build secret '${secret_id}': empty value"
+                continue
+              fi
+              secret_file=$(mktemp "$SECRET_DIR/secret.XXXXXX")
+              chmod 600 "$secret_file"
+              printf '%s' "$secret_value" > "$secret_file"
+              DOCKER_BUILD_CMD="$DOCKER_BUILD_CMD --secret id=${secret_id},src=\"${secret_file}\""
+              echo "passing build secret '${secret_id}'"
+            done <<< "$BUILD_SECRETS"
+            unset BUILD_SECRETS secret_value line
+          fi
+          # end build secrets
 
           if [ "${{ inputs.useSshAgent }}" == "true" ]; then
             echo "forwarding SSH agent into build"
